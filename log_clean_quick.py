@@ -14,6 +14,11 @@ Key behaviors
 - Preserves original line breaks inside messages.
 - Labels assistant output by provider name (codex/claude/gemini).
 - Emits `cmd:` lines from tool-call commands (default) and/or regex bash scraping.
+- Supports verbosity levels (10 = raw, 5 = structured summary via Ollama).
+- Automatically chunks large transcripts based on model context limits.
+- Writes chunk inputs/outputs to dump/ for inspection (verbosity 5).
+- Supports prompt overrides via --prompt-file.
+- Supports filtering to turns containing a query (--query).
 
 Quick usage
 -----------
@@ -22,6 +27,11 @@ python3 log_clean_quick.py --all        # all providers, last convo each
 python3 log_clean_quick.py --codex      # codex only
 python3 log_clean_quick.py --no-cmds    # disable tool-call command extraction
 python3 log_clean_quick.py --include-bash
+python3 log_clean_quick.py --verbosity 5 --summary-model granite4
+python3 log_clean_quick.py --verbosity 5 --summary-mode reduce
+python3 log_clean_quick.py --verbosity 5 --dump-dir dump
+python3 log_clean_quick.py --verbosity 5 --prompt-file dump2/prompt2.txt
+python3 log_clean_quick.py --query diary --claude --recent 50
 """
 import argparse
 import json
@@ -284,6 +294,270 @@ def extract_bash_commands(text):
     return deduped
 
 
+MODEL_CONTEXT_LIMITS = {
+    "gemma3:1b": 32768,
+    "gemma3:4b": 128000,
+    "gemma3:12b": 128000,
+    "gemma3:27b": 128000,
+    "granite4": 128000,
+    "granite4:8b": 128000,
+    "granite4:20b": 128000,
+}
+DEFAULT_CONTEXT_LIMIT = 32768
+CHARS_PER_TOKEN = 4
+SUMMARY_INPUT_FRACTION = 0.7
+SUMMARY_OUTPUT_TOKENS = 1024
+SUMMARY_MAX_PASSES = 4
+DUMP_DIR_DEFAULT = "dump"
+MODEL_VERBOSITY_DEFAULTS = {
+    "qwen3-vl:4b": 5,
+    "gemma3:4b": 4,
+}
+
+
+def render_prompt_template(template, transcript, chunk_index=None, chunk_total=None):
+    text = template
+    if "{{transcript}}" not in text:
+        text = text.rstrip() + "\n\nTranscript:\n{{transcript}}\n"
+    text = text.replace("{{transcript}}", transcript)
+    text = text.replace("{{chunk_index}}", "" if chunk_index is None else str(chunk_index))
+    text = text.replace("{{chunk_total}}", "" if chunk_total is None else str(chunk_total))
+    return text
+
+
+def build_summary_prompt(transcript, chunk_index=None, chunk_total=None, prompt_template=None):
+    if prompt_template:
+        return render_prompt_template(prompt_template, transcript, chunk_index, chunk_total)
+    chunk_note = ""
+    if chunk_index is not None and chunk_total:
+        chunk_note = f"(chunk {chunk_index} of {chunk_total})\n"
+    return (
+        f"{transcript}\n\n"
+        "========\n"
+        f"{chunk_note}"
+        "summarize the major categories of what i did in this conversation, "
+        "what decisions where made and why, and what code artifacts we created "
+        "or touched, and a list of common commands and their context:\n"
+        "include .md, .yaml, and any code as artifacts\n"
+    )
+
+
+def build_meta_summary_prompt(summary_text):
+    return (
+        "You are consolidating multiple chunk summaries into one final handoff memo.\n\n"
+        "Input: summaries from earlier chunks.\n\n"
+        "Your job:\n"
+        "1) Produce one consolidated summary (no duplicates).\n"
+        "2) Keep the same sections as before (work, decisions, artifacts, commands, next steps, risks).\n"
+        "3) Stay concise and factual.\n\n"
+        "Chunk summaries:\n"
+        f"{summary_text}\n"
+    )
+
+
+def ensure_dump_dir(base_dir):
+    if not base_dir:
+        return None
+    base = Path(base_dir).expanduser()
+    base.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    run_dir = base / f"log_clean_quick-{timestamp}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    return run_dir
+
+
+def write_dump_file(dump_dir, name, content):
+    if not dump_dir:
+        return
+    path = dump_dir / name
+    path.write_text(content, encoding="utf-8")
+
+
+def write_manifest(dump_dir, data):
+    if not dump_dir:
+        return
+    manifest = dump_dir / "manifest.json"
+    manifest.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def estimate_tokens(text):
+    if not text:
+        return 0
+    return max(1, int(len(text) / CHARS_PER_TOKEN))
+
+
+def model_context_limit(model):
+    if not model:
+        return DEFAULT_CONTEXT_LIMIT
+    for key, limit in MODEL_CONTEXT_LIMITS.items():
+        if model == key or model.startswith(key):
+            return limit
+    return DEFAULT_CONTEXT_LIMIT
+
+
+def model_default_verbosity(model):
+    if not model:
+        return None
+    for key, value in MODEL_VERBOSITY_DEFAULTS.items():
+        if model == key or model.startswith(key):
+            return value
+    return None
+
+
+def matches_query(text, query):
+    if not query:
+        return True
+    return query.lower() in text.lower()
+
+
+def summary_char_budget(model, prompt_template=None):
+    base_prompt = build_summary_prompt("", prompt_template=prompt_template)
+    limit_tokens = model_context_limit(model)
+    base_tokens = estimate_tokens(base_prompt)
+    budget_tokens = int(limit_tokens * SUMMARY_INPUT_FRACTION) - base_tokens - SUMMARY_OUTPUT_TOKENS
+    if budget_tokens < 1024:
+        budget_tokens = 1024
+    return budget_tokens * CHARS_PER_TOKEN
+
+
+def chunk_text_by_lines(text, max_chars):
+    if not text:
+        return []
+    lines = text.splitlines()
+    chunks = []
+    current = []
+    current_len = 0
+    for line in lines:
+        line_len = len(line) + 1
+        if line_len > max_chars:
+            if current:
+                chunks.append("\n".join(current))
+                current = []
+                current_len = 0
+            start = 0
+            while start < len(line):
+                chunks.append(line[start : start + max_chars])
+                start += max_chars
+            continue
+        if current and current_len + line_len > max_chars:
+            chunks.append("\n".join(current))
+            current = [line]
+            current_len = line_len
+        else:
+            current.append(line)
+            current_len += line_len
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
+
+
+def summarize_chunks(chunks, model, dump_dir=None, prefix="chunk", prompt_template=None):
+    summaries = []
+    total = len(chunks)
+    for idx, chunk in enumerate(chunks, 1):
+        prompt = build_summary_prompt(
+            chunk,
+            chunk_index=idx,
+            chunk_total=total,
+            prompt_template=prompt_template,
+        )
+        summary, error = run_ollama(model, prompt)
+        if error:
+            return None, error
+        if dump_dir:
+            base = f"{prefix}-{idx:03d}"
+            write_dump_file(dump_dir, f"{base}.input.txt", chunk)
+            write_dump_file(dump_dir, f"{base}.summary.txt", summary.strip())
+        summaries.append(summary.strip())
+    return summaries, None
+
+
+def reduce_summaries(text, model, max_chars, dump_dir=None, prompt_template=None):
+    reduced = text
+    for pass_idx in range(1, SUMMARY_MAX_PASSES + 1):
+        if len(reduced) <= max_chars:
+            break
+        if dump_dir:
+            write_dump_file(dump_dir, f"reduce-pass-{pass_idx}-input.txt", reduced)
+        chunks = chunk_text_by_lines(reduced, max_chars)
+        summaries, error = summarize_chunks(
+            chunks,
+            model,
+            dump_dir,
+            prefix=f"reduce{pass_idx}-chunk",
+            prompt_template=prompt_template,
+        )
+        if error:
+            return None, error
+        reduced = "\n\n".join(
+            f"Chunk {idx + 1}/{len(summaries)} summary:\n{summary}"
+            for idx, summary in enumerate(summaries)
+        )
+        if dump_dir:
+            write_dump_file(dump_dir, f"reduce-pass-{pass_idx}-output.txt", reduced)
+    return reduced, None
+
+
+def summarize_transcript(transcript, model, mode="chrono", dump_dir=None, prompt_template=None):
+    max_chars = summary_char_budget(model, prompt_template=prompt_template)
+    if len(transcript) <= max_chars and mode == "reduce":
+        prompt = build_summary_prompt(transcript, prompt_template=prompt_template)
+        summary, error = run_ollama(model, prompt)
+        if not error and dump_dir:
+            write_dump_file(dump_dir, "chunk-001.input.txt", transcript)
+            write_dump_file(dump_dir, "chunk-001.summary.txt", summary)
+            write_dump_file(dump_dir, "final-summary.txt", summary)
+        return summary, error
+
+    chunks = chunk_text_by_lines(transcript, max_chars)
+    summaries, error = summarize_chunks(chunks, model, dump_dir=dump_dir, prompt_template=prompt_template)
+    if error:
+        return None, error
+    combined = "\n\n".join(
+        f"Chunk {idx + 1}/{len(summaries)} summary:\n{summary}"
+        for idx, summary in enumerate(summaries)
+    )
+    if dump_dir:
+        write_dump_file(dump_dir, "chunk-summaries.txt", combined)
+
+    if mode == "chrono":
+        if dump_dir:
+            write_dump_file(dump_dir, "final-summary.txt", combined)
+        return combined, None
+
+    combined, error = reduce_summaries(
+        combined,
+        model,
+        max_chars,
+        dump_dir=dump_dir,
+        prompt_template=prompt_template,
+    )
+    if error:
+        return None, error
+
+    final_prompt = build_meta_summary_prompt(combined)
+    summary, error = run_ollama(model, final_prompt)
+    if not error and dump_dir:
+        write_dump_file(dump_dir, "final-summary.txt", summary)
+    return summary, error
+
+
+def run_ollama(model, prompt):
+    try:
+        result = subprocess.run(
+            ["ollama", "run", model],
+            input=prompt,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return None, "ollama not found in PATH"
+    if result.returncode != 0:
+        return None, result.stderr.strip() or "ollama failed"
+    return result.stdout.strip(), None
+
+
 def iter_codex(path, include_tools, include_cmds):
     with path.open("r", encoding="utf-8", errors="replace") as handle:
         for line in handle:
@@ -441,12 +715,47 @@ def main():
     )
     parser.add_argument("--no-header", action="store_true", help="Suppress file headers.")
     parser.add_argument("--max-chars", type=int, default=0, help="Max chars per message.")
+    parser.add_argument("--query", help="Filter to turns containing this term (case-insensitive).")
     parser.add_argument(
         "--tour",
         action="store_true",
         help="Run a guided demo of cleaned output with colorized separators.",
     )
+    parser.add_argument(
+        "--verbosity",
+        type=int,
+        default=None,
+        help="Verbosity level (1-10). Implemented: 10=raw, 5=summary. Default: model-based or 10.",
+    )
+    parser.add_argument(
+        "--summary-model",
+        default="granite4",
+        help="Ollama model name for summaries (used with verbosity 5).",
+    )
+    parser.add_argument(
+        "--prompt-file",
+        help="Path to a prompt template file (use {{transcript}} placeholder).",
+    )
+    parser.add_argument(
+        "--summary-mode",
+        choices=["chrono", "reduce"],
+        default="chrono",
+        help="Summary mode for verbosity 5 (chrono = per-chunk output, reduce = consolidated).",
+    )
+    parser.add_argument(
+        "--dump-dir",
+        default=DUMP_DIR_DEFAULT,
+        help="Base directory for dump output (verbosity 5).",
+    )
+    parser.add_argument(
+        "--no-dump",
+        action="store_true",
+        help="Disable dump output for verbosity 5.",
+    )
     args = parser.parse_args()
+
+    if args.verbosity is None:
+        args.verbosity = model_default_verbosity(args.summary_model) or 10
 
     if args.tour:
         demo_sets = [
@@ -487,10 +796,23 @@ def main():
         safe_print("No log files found.")
         return 1
 
+    output_lines = []
     for path in files:
         provider = detect_provider_from_path(path)
-        if not args.no_header:
-            safe_print(f"=== {provider} {path}\n")
+        header = f"=== {provider} {path}\n"
+        header_printed = False
+        def emit(line):
+            nonlocal header_printed
+            if not header_printed and not args.no_header:
+                if args.verbosity == 10:
+                    safe_print(header)
+                else:
+                    output_lines.append(header.rstrip())
+                header_printed = True
+            if args.verbosity == 10:
+                safe_print(f"{line}\n")
+            else:
+                output_lines.append(line.rstrip())
         if provider == "claude":
             iterator = iter_claude(path, args.include_tools, args.include_cmds)
         elif provider == "gemini":
@@ -504,21 +826,74 @@ def main():
                 continue
             if is_preamble(role, raw, provider):
                 continue
+            match_raw = raw
             if args.max_chars and len(raw) > args.max_chars:
                 raw = raw[: args.max_chars] + "…"
-            key = (role, re.sub(r"\s+", " ", raw.strip()))
-            if key == last:
-                continue
-            last = key
-            label = label_for_role(role, provider)
-            if label == "cmd":
-                safe_print(f"cmd: {format_cmd(raw)}\n")
-            else:
-                safe_print(f"{label}:\n{raw}\n")
+            if matches_query(match_raw, args.query):
+                key = (role, re.sub(r"\s+", " ", raw.strip()))
+                if key == last:
+                    continue
+                last = key
+                label = label_for_role(role, provider)
+                if label == "cmd":
+                    line = f"cmd: {format_cmd(raw)}"
+                else:
+                    line = f"{label}:\n{raw}\n"
+                emit(line)
             if args.include_bash and role in ("user", "assistant"):
                 for cmd in extract_bash_commands(raw):
-                    safe_print(f"cmd: {format_cmd(cmd)}\n")
-        safe_print("")
+                    if not matches_query(cmd, args.query):
+                        continue
+                    line = f"cmd: {format_cmd(cmd)}"
+                    emit(line)
+        if header_printed:
+            if args.verbosity == 10:
+                safe_print("")
+            else:
+                output_lines.append("")
+
+    if args.verbosity == 10:
+        return 0
+
+    transcript = "\n".join(output_lines).strip()
+    if args.verbosity == 5:
+        dump_dir = None
+        prompt_template = None
+        if args.prompt_file:
+            prompt_path = Path(args.prompt_file).expanduser()
+            if not prompt_path.exists():
+                safe_print(f"Prompt file not found: {prompt_path}")
+                return 1
+            prompt_template = prompt_path.read_text(encoding="utf-8")
+        if not args.no_dump:
+            dump_dir = ensure_dump_dir(args.dump_dir)
+            if dump_dir:
+                write_manifest(
+                    dump_dir,
+                    {
+                        "model": args.summary_model,
+                        "mode": args.summary_mode,
+                        "context_limit": model_context_limit(args.summary_model),
+                        "max_chunk_chars": summary_char_budget(args.summary_model, prompt_template=prompt_template),
+                        "providers": providers,
+                        "files": [str(path) for path in files],
+                        "prompt_file": str(prompt_path) if args.prompt_file else None,
+                    },
+                )
+        summary, error = summarize_transcript(
+            transcript,
+            args.summary_model,
+            mode=args.summary_mode,
+            dump_dir=dump_dir,
+            prompt_template=prompt_template,
+        )
+        if error:
+            safe_print(f"Summary error: {error}")
+            return 1
+        safe_print(summary)
+        return 0
+
+    safe_print("Only verbosity 10 (raw) and 5 (summary) are implemented.")
     return 0
 
 

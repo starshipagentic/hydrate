@@ -99,6 +99,8 @@ import signal
 from datetime import datetime
 from pathlib import Path
 
+SUMMARY_MODEL_DEFAULT = "gemma3:4b"
+
 
 try:
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)

@@ -27,7 +27,7 @@ python3 log_clean_quick.py --all        # all providers, last convo each
 python3 log_clean_quick.py --codex      # codex only
 python3 log_clean_quick.py --no-cmds    # disable tool-call command extraction
 python3 log_clean_quick.py --include-bash
-python3 log_clean_quick.py --verbosity 5 --summary-model granite4
+python3 log_clean_quick.py --verbosity 5 --summary-model gemma3:4b
 python3 log_clean_quick.py --verbosity 5 --summary-mode reduce
 python3 log_clean_quick.py --verbosity 5 --dump-dir dump
 python3 log_clean_quick.py --verbosity 5 --prompt-file dump2/prompt2.txt
@@ -309,6 +309,7 @@ SUMMARY_INPUT_FRACTION = 0.7
 SUMMARY_OUTPUT_TOKENS = 1024
 SUMMARY_MAX_PASSES = 4
 DUMP_DIR_DEFAULT = "dump"
+SUMMARY_MODEL_DEFAULT = "gemma3:4b"
 MODEL_VERBOSITY_DEFAULTS = {
     "qwen3-vl:4b": 5,
     "gemma3:4b": 4,
@@ -729,7 +730,7 @@ def main():
     )
     parser.add_argument(
         "--summary-model",
-        default="granite4",
+        default=SUMMARY_MODEL_DEFAULT,
         help="Ollama model name for summaries (used with verbosity 5).",
     )
     parser.add_argument(
